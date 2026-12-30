@@ -1,6 +1,7 @@
 import { botStore, type BotUserChanges } from "./bot-store.server";
 import { tg } from "./telegram-api.server";
 import { writeMessageForPost } from "./ai-writer.server";
+import { readWithAccount } from "./channel-reader.server";
 import {
   accountErrorText,
   errorCode,
@@ -69,12 +70,26 @@ export async function checkChannels(): Promise<{ checked: number; sent: number; 
   // Each channel page is read once per run, however many people watch it.
   const names = [...new Set(rows.map((row) => row.username))];
   const postsByChannel = new Map<string, ChannelPost[]>();
+  const viaAccount = new Set<string>();
+  // A channel is read with the account of someone who watches it.
+  const watchers = await store.getUsers([...new Set(rows.map((row) => row.chat_id))]);
+  const sessions = new Map(watchers.flatMap((user) => (user.logged_in && user.session ? [[user.chat_id, user.session]] : [])));
+  const readers = new Map<string, string>();
+  for (const row of rows) {
+    const session = sessions.get(row.chat_id);
+    if (session && !readers.has(row.username)) readers.set(row.username, session);
+  }
+  const load = new Map<string, number>();
+  for (const session of readers.values()) load.set(session, (load.get(session) ?? 0) + 1);
   let failed = 0;
   for (let index = 0; index < names.length; index += FETCH_BATCH) {
     await Promise.all(
       names.slice(index, index + FETCH_BATCH).map(async (name) => {
         try {
-          postsByChannel.set(name, await fetchPosts(name));
+          const session = readers.get(name);
+          const read = session ? await readWithAccount(session, name, load.get(session) ?? 1) : null;
+          if (read) viaAccount.add(name);
+          postsByChannel.set(name, read ?? (await fetchPosts(name)));
         } catch (error) {
           failed += 1;
           console.error(`Channel ${name} check failed`, error);
@@ -102,6 +117,8 @@ export async function checkChannels(): Promise<{ checked: number; sent: number; 
           // Mark the post as seen first: missing one message is better than writing to a person twice.
           await store.updateChannel(user.chat_id, channel.username, { last_post_id: post.id });
           if (!postMatches(post.text, channel.keyword)) continue;
+          const age = () => (post.date ? `${((Date.now() - post.date) / 1000).toFixed(1)}s after publishing` : "age unknown");
+          console.log(`Post ${channel.username}/${post.id} noticed ${age()} (${viaAccount.has(channel.username) ? "account" : "web"})`);
           const status: string[] = [];
           const remaining: string[] = [];
           let autoCount = 0;
@@ -150,6 +167,7 @@ export async function checkChannels(): Promise<{ checked: number; sent: number; 
               connection ??= await openSender(user.session ?? "");
               await connection.client.sendMessage(target, { message });
               written += 1;
+              console.log(`Post ${channel.username}/${post.id} answered ${age()}`);
               status.push(`✅ ${target} ga akkauntingizdan yozildi`);
             } catch (error) {
               const code = errorCode(error);

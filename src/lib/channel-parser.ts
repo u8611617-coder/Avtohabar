@@ -4,6 +4,7 @@ export type ChannelPost = {
   id: number;
   text: string;
   targets: string[]; // "@username" or "+998901234567"
+  date?: number; // when it was published, milliseconds
 };
 
 const RESERVED = new Set(["s", "joinchat", "addstickers", "share", "iv", "proxy", "socks", "addlist"]);
@@ -70,7 +71,13 @@ export function parseChannelPosts(html: string, channel: string): ChannelPost[] 
     const segment = raw.replace(/<a class="tgme_widget_message_reply[\s\S]*?<\/a>/g, "");
     const textMatch = /class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)<\/div>/.exec(segment);
     const text = textMatch?.[1] ? htmlToText(textMatch[1]) : "";
-    posts.push({ id: Number(idMatch[1]), text, targets: extractTargets(segment, text, channel) });
+    const time = /<time[^>]*datetime="([^"]+)"/.exec(segment)?.[1];
+    posts.push({
+      id: Number(idMatch[1]),
+      text,
+      targets: extractTargets(segment, text, channel),
+      ...(time ? { date: Date.parse(time) } : {}),
+    });
   }
   return posts.sort((a, b) => a.id - b.id);
 }
@@ -109,4 +116,40 @@ export function parseInvite(input: string): { bot: string; param: string | null 
   if (!name || !name.endsWith("bot") || rest.length) return null;
   if (second !== undefined && !/^[A-Za-z0-9_-]{1,64}$/.test(second)) return null;
   return { bot: `@${name}`, param: second ?? null };
+}
+
+// A message as the account reads it from Telegram (only the fields used here).
+export type AccountMessage = {
+  id: number;
+  className: string;
+  message?: string;
+  date: number; // seconds
+  groupedId?: { toString(): string } | undefined;
+  entities?: { url?: string }[] | undefined;
+  replyMarkup?: { rows?: { buttons: { url?: string }[] }[] } | undefined;
+};
+
+// The same posts as the web page gives, built from the account's messages. An album arrives as
+// several messages; it is one post, numbered by its first message so it is never answered twice.
+export function postsFromMessages(messages: AccountMessage[], channel: string): ChannelPost[] {
+  const groups = new Map<string, AccountMessage[]>();
+  for (const message of [...messages].sort((a, b) => a.id - b.id)) {
+    if (message.className !== "Message") continue; // "pinned a message" and the like
+    const key = message.groupedId ? `g${message.groupedId.toString()}` : `m${message.id}`;
+    groups.set(key, [...(groups.get(key) ?? []), message]);
+  }
+  return [...groups.values()].map((group) => {
+    const first = group[0]!;
+    const text = group.map((message) => message.message ?? "").filter(Boolean).join("\n").trim();
+    // Links hidden behind words or buttons, written the way extractTargets reads them.
+    const links = group
+      .flatMap((message) => [
+        ...(message.entities ?? []).map((entity) => entity.url),
+        ...(message.replyMarkup?.rows ?? []).flatMap((row) => row.buttons.map((button) => button.url)),
+      ])
+      .filter(Boolean)
+      .map((url) => `href="${url}"`)
+      .join(" ");
+    return { id: first.id, text, targets: extractTargets(links, text, channel), date: first.date * 1000 };
+  });
 }
